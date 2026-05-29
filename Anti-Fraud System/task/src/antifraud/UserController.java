@@ -10,7 +10,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.util.List;
 import java.util.Map;
 
-/** REST endpoints for user registration, listing, and deletion. */
+/** REST endpoints for user registration, listing, deletion, role management, and locking. */
 @RestController
 @RequestMapping("/api/auth")
 public class UserController {
@@ -49,5 +49,19 @@ public class UserController {
                 "username", deleted,
                 "status", "Deleted successfully!"
         ));
+    }
+
+    /** Changes a user's role (MERCHANT or SUPPORT only); ADMINISTRATOR role cannot be assigned. */
+    @PutMapping("/role")
+    public ResponseEntity<UserResponse> changeRole(@RequestBody RoleChangeRequest request) {
+        User user = userService.changeRole(request.getUsername(), request.getRole());
+        return ResponseEntity.ok(new UserResponse(user));
+    }
+
+    /** Locks or unlocks a user; ADMINISTRATOR cannot be locked. */
+    @PutMapping("/access")
+    public ResponseEntity<Map<String, String>> updateAccess(@RequestBody LockRequest request) {
+        String status = userService.updateAccess(request.getUsername(), request.getOperation());
+        return ResponseEntity.ok(Map.of("status", status));
     }
 }

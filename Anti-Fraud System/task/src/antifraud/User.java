@@ -2,7 +2,7 @@ package antifraud;
 
 import jakarta.persistence.*;
 
-/** Persisted user account with BCrypt-hashed password. */
+/** Persisted user account with BCrypt-hashed password, role, and lock status. */
 @Entity
 @Table(name = "users")
 public class User {
@@ -20,6 +20,12 @@ public class User {
     @Column(nullable = false)
     private String password;
 
+    @Column(nullable = false)
+    private String role;
+
+    @Column(nullable = false)
+    private boolean locked;
+
     public Long getId() { return id; }
 
     public String getName() { return name; }
@@ -30,4 +36,10 @@ public class User {
 
     public String getPassword() { return password; }
     public void setPassword(String password) { this.password = password; }
+
+    public String getRole() { return role; }
+    public void setRole(String role) { this.role = role; }
+
+    public boolean isLocked() { return locked; }
+    public void setLocked(boolean locked) { this.locked = locked; }
 }
