@@ -4,14 +4,15 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import java.time.LocalDateTime;
+import java.util.List;
 
-/** Supports correlation-rule queries over the transaction history. */
+/** Supports correlation queries, history listing, and feedback lookups. */
 public interface TransactionRepository extends JpaRepository<TransactionRecord, Long> {
 
-    /**
-     * Counts distinct IP addresses for the given card in the time window,
-     * excluding the IP of the transaction under review.
-     */
+    List<TransactionRecord> findAllByOrderByIdAsc();
+
+    List<TransactionRecord> findByNumberOrderByIdAsc(String number);
+
     @Query("SELECT COUNT(DISTINCT t.ip) FROM TransactionRecord t " +
            "WHERE t.number = :number AND t.ip <> :ip " +
            "AND t.date > :start AND t.date <= :end")
@@ -21,10 +22,6 @@ public interface TransactionRepository extends JpaRepository<TransactionRecord, 
             @Param("start") LocalDateTime start,
             @Param("end") LocalDateTime end);
 
-    /**
-     * Counts distinct regions for the given card in the time window,
-     * excluding the region of the transaction under review.
-     */
     @Query("SELECT COUNT(DISTINCT t.region) FROM TransactionRecord t " +
            "WHERE t.number = :number AND t.region <> :region " +
            "AND t.date > :start AND t.date <= :end")

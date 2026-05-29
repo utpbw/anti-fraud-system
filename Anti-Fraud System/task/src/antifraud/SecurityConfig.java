@@ -44,6 +44,10 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST,
                                 "/api/antifraud/transaction",
                                 "/api/antifraud/transaction/").hasRole("MERCHANT")
+                        .requestMatchers(HttpMethod.PUT, "/api/antifraud/transaction").hasRole("SUPPORT")
+                        .requestMatchers(HttpMethod.GET,
+                                "/api/antifraud/history",
+                                "/api/antifraud/history/**").hasRole("SUPPORT")
                         .requestMatchers("/api/antifraud/suspicious-ip",
                                 "/api/antifraud/suspicious-ip/**").hasRole("SUPPORT")
                         .requestMatchers("/api/antifraud/stolencard",

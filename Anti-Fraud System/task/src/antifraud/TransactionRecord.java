@@ -1,9 +1,10 @@
 package antifraud;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.*;
 import java.time.LocalDateTime;
 
-/** Persisted transaction event used for correlation-rule history lookups. */
+/** Persisted transaction event with validation result and optional SUPPORT feedback. */
 @Entity
 @Table(name = "transaction_history")
 public class TransactionRecord {
@@ -18,6 +19,14 @@ public class TransactionRecord {
     private String region;
     private LocalDateTime date;
 
+    @Column(nullable = false)
+    private String result = "";
+
+    @Column(nullable = false)
+    private String feedback = "";
+
+    /** Exposed as "transactionId" in JSON to match the API contract. */
+    @JsonProperty("transactionId")
     public Long getId() { return id; }
 
     public Long getAmount() { return amount; }
@@ -34,4 +43,10 @@ public class TransactionRecord {
 
     public LocalDateTime getDate() { return date; }
     public void setDate(LocalDateTime date) { this.date = date; }
+
+    public String getResult() { return result; }
+    public void setResult(String result) { this.result = result; }
+
+    public String getFeedback() { return feedback; }
+    public void setFeedback(String feedback) { this.feedback = feedback; }
 }

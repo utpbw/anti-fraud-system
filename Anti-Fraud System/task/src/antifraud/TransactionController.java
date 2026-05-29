@@ -4,38 +4,44 @@ import jakarta.validation.Valid;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 
-/** Handles transaction validation and the suspicious-IP / stolen-card blacklist endpoints. */
+/** Handles transaction validation, blacklist management, history, and feedback endpoints. */
 @RestController
 @RequestMapping("/api/antifraud")
 public class TransactionController {
 
+    private static final Set<String> VALID_RESULTS =
+            Set.of("ALLOWED", "MANUAL_PROCESSING", "PROHIBITED");
+
     private final SuspiciousIpRepository suspiciousIpRepository;
     private final StolenCardRepository stolenCardRepository;
     private final TransactionRepository transactionRepository;
+    private final TransactionLimitsRepository limitsRepository;
 
     public TransactionController(SuspiciousIpRepository suspiciousIpRepository,
                                  StolenCardRepository stolenCardRepository,
-                                 TransactionRepository transactionRepository) {
+                                 TransactionRepository transactionRepository,
+                                 TransactionLimitsRepository limitsRepository) {
         this.suspiciousIpRepository = suspiciousIpRepository;
         this.stolenCardRepository = stolenCardRepository;
         this.transactionRepository = transactionRepository;
+        this.limitsRepository = limitsRepository;
     }
 
+    // ── Transaction validation ───────────────────────────────────────────────
+
     /**
-     * Validates a transaction against amount thresholds, blacklists, and
-     * correlation rules (unique IPs / regions in the last hour for the same card).
-     * All transactions are persisted regardless of outcome.
+     * Validates a transaction against dynamic limits, blacklists, and
+     * correlation rules; persists the record with its result for history.
      */
     @PostMapping("/transaction")
+    @Transactional
     public ResponseEntity<TransactionResult> processTransaction(
             @Valid @RequestBody Transaction transaction) {
 
@@ -46,20 +52,20 @@ public class TransactionController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid card number");
         }
 
+        TransactionLimits limits = getLimits();
         List<String> prohibitedReasons = new ArrayList<>();
         List<String> manualReasons = new ArrayList<>();
 
         long amount = transaction.getAmount();
-        if (amount > 1500) {
+        if (amount > limits.getMaxManual()) {
             prohibitedReasons.add("amount");
-        } else if (amount > 200) {
+        } else if (amount > limits.getMaxAllowed()) {
             manualReasons.add("amount");
         }
 
         if (suspiciousIpRepository.findByIp(transaction.getIp()).isPresent()) {
             prohibitedReasons.add("ip");
         }
-
         if (stolenCardRepository.findByNumber(transaction.getNumber()).isPresent()) {
             prohibitedReasons.add("card-number");
         }
@@ -101,14 +107,69 @@ public class TransactionController {
         record.setNumber(transaction.getNumber());
         record.setRegion(transaction.getRegion());
         record.setDate(transaction.getDate());
+        record.setResult(result.getResult());
         transactionRepository.save(record);
 
         return ResponseEntity.ok(result);
     }
 
-    // ── Suspicious IP blacklist ──────────────────────────────────────────────
+    // ── Feedback ─────────────────────────────────────────────────────────────
 
-    /** Adds an IPv4 address to the suspicious-IP blacklist. */
+    /**
+     * Records SUPPORT feedback for a transaction and adjusts the fraud-detection
+     * limits following the feedback table (increase/decrease rules).
+     */
+    @PutMapping("/transaction")
+    @Transactional
+    public ResponseEntity<TransactionRecord> addFeedback(@RequestBody FeedbackRequest request) {
+        if (request.getFeedback() == null || !VALID_RESULTS.contains(request.getFeedback())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid feedback value");
+        }
+
+        TransactionRecord tr = transactionRepository.findById(request.getTransactionId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        "Transaction not found"));
+
+        if (!tr.getFeedback().isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Feedback already set");
+        }
+
+        if (tr.getResult().equals(request.getFeedback())) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Feedback matches transaction result");
+        }
+
+        updateLimits(tr.getResult(), request.getFeedback(), tr.getAmount());
+
+        tr.setFeedback(request.getFeedback());
+        transactionRepository.save(tr);
+        return ResponseEntity.ok(tr);
+    }
+
+    // ── History ───────────────────────────────────────────────────────────────
+
+    /** Returns all transaction history sorted by ID ascending. */
+    @GetMapping("/history")
+    public ResponseEntity<List<TransactionRecord>> getHistory() {
+        return ResponseEntity.ok(transactionRepository.findAllByOrderByIdAsc());
+    }
+
+    /** Returns transaction history for a specific card number, sorted by ID ascending. */
+    @GetMapping("/history/{number}")
+    public ResponseEntity<List<TransactionRecord>> getHistoryByCard(
+            @PathVariable String number) {
+        if (!ValidationUtils.isValidCardNumber(number)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid card number");
+        }
+        List<TransactionRecord> records = transactionRepository.findByNumberOrderByIdAsc(number);
+        if (records.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No transactions found");
+        }
+        return ResponseEntity.ok(records);
+    }
+
+    // ── Suspicious IP blacklist ───────────────────────────────────────────────
+
     @PostMapping("/suspicious-ip")
     public ResponseEntity<SuspiciousIp> addSuspiciousIp(@RequestBody SuspiciousIp request) {
         if (!ValidationUtils.isValidIp(request.getIp())) {
@@ -121,7 +182,6 @@ public class TransactionController {
         }
     }
 
-    /** Removes an IPv4 address from the suspicious-IP blacklist. */
     @DeleteMapping("/suspicious-ip/{ip}")
     public ResponseEntity<Map<String, String>> deleteSuspiciousIp(@PathVariable String ip) {
         if (!ValidationUtils.isValidIp(ip)) {
@@ -133,15 +193,13 @@ public class TransactionController {
         return ResponseEntity.ok(Map.of("status", "IP " + ip + " successfully removed!"));
     }
 
-    /** Returns all blacklisted IPs sorted by ID ascending. */
     @GetMapping("/suspicious-ip")
     public ResponseEntity<List<SuspiciousIp>> getSuspiciousIps() {
         return ResponseEntity.ok(suspiciousIpRepository.findAllByOrderByIdAsc());
     }
 
-    // ── Stolen card blacklist ────────────────────────────────────────────────
+    // ── Stolen card blacklist ─────────────────────────────────────────────────
 
-    /** Adds a card number (Luhn-validated) to the stolen-card blacklist. */
     @PostMapping("/stolencard")
     public ResponseEntity<StolenCard> addStolenCard(@RequestBody StolenCard request) {
         if (!ValidationUtils.isValidCardNumber(request.getNumber())) {
@@ -154,7 +212,6 @@ public class TransactionController {
         }
     }
 
-    /** Removes a card number from the stolen-card blacklist. */
     @DeleteMapping("/stolencard/{number}")
     public ResponseEntity<Map<String, String>> deleteStolenCard(@PathVariable String number) {
         if (!ValidationUtils.isValidCardNumber(number)) {
@@ -166,9 +223,51 @@ public class TransactionController {
         return ResponseEntity.ok(Map.of("status", "Card " + number + " successfully removed!"));
     }
 
-    /** Returns all stolen card numbers sorted by ID ascending. */
     @GetMapping("/stolencard")
     public ResponseEntity<List<StolenCard>> getStolenCards() {
         return ResponseEntity.ok(stolenCardRepository.findAllByOrderByIdAsc());
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    private TransactionLimits getLimits() {
+        return limitsRepository.findById(1L)
+                .orElseGet(() -> limitsRepository.save(new TransactionLimits()));
+    }
+
+    /** Adjusts maxAllowed/maxManual based on the feedback table. */
+    private void updateLimits(String result, String feedback, long amount) {
+        TransactionLimits limits = getLimits();
+        switch (result + ":" + feedback) {
+            case "ALLOWED:MANUAL_PROCESSING":
+                limits.setMaxAllowed(decreased(limits.getMaxAllowed(), amount));
+                break;
+            case "ALLOWED:PROHIBITED":
+                limits.setMaxAllowed(decreased(limits.getMaxAllowed(), amount));
+                limits.setMaxManual(decreased(limits.getMaxManual(), amount));
+                break;
+            case "MANUAL_PROCESSING:ALLOWED":
+                limits.setMaxAllowed(increased(limits.getMaxAllowed(), amount));
+                break;
+            case "MANUAL_PROCESSING:PROHIBITED":
+                limits.setMaxManual(decreased(limits.getMaxManual(), amount));
+                break;
+            case "PROHIBITED:ALLOWED":
+                limits.setMaxAllowed(increased(limits.getMaxAllowed(), amount));
+                limits.setMaxManual(increased(limits.getMaxManual(), amount));
+                break;
+            case "PROHIBITED:MANUAL_PROCESSING":
+                limits.setMaxManual(increased(limits.getMaxManual(), amount));
+                break;
+        }
+        limitsRepository.save(limits);
+    }
+
+    private static long increased(long current, long amount) {
+        return (long) Math.ceil(0.8 * current + 0.2 * amount);
+    }
+
+    private static long decreased(long current, long amount) {
+        return (long) Math.ceil(0.8 * current - 0.2 * amount);
     }
 }
