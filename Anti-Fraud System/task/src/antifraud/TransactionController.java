@@ -7,6 +7,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -19,16 +20,20 @@ public class TransactionController {
 
     private final SuspiciousIpRepository suspiciousIpRepository;
     private final StolenCardRepository stolenCardRepository;
+    private final TransactionRepository transactionRepository;
 
     public TransactionController(SuspiciousIpRepository suspiciousIpRepository,
-                                 StolenCardRepository stolenCardRepository) {
+                                 StolenCardRepository stolenCardRepository,
+                                 TransactionRepository transactionRepository) {
         this.suspiciousIpRepository = suspiciousIpRepository;
         this.stolenCardRepository = stolenCardRepository;
+        this.transactionRepository = transactionRepository;
     }
 
     /**
-     * Evaluates a transaction against amount thresholds, the suspicious-IP blacklist,
-     * and the stolen-card blacklist; returns all contributing reasons sorted alphabetically.
+     * Validates a transaction against amount thresholds, blacklists, and
+     * correlation rules (unique IPs / regions in the last hour for the same card).
+     * All transactions are persisted regardless of outcome.
      */
     @PostMapping("/transaction")
     public ResponseEntity<TransactionResult> processTransaction(
@@ -59,18 +64,46 @@ public class TransactionController {
             prohibitedReasons.add("card-number");
         }
 
+        LocalDateTime endDate = transaction.getDate();
+        LocalDateTime startDate = endDate.minusHours(1);
+
+        long distinctIps = transactionRepository.countDistinctIpsExcluding(
+                transaction.getNumber(), transaction.getIp(), startDate, endDate);
+        if (distinctIps > 2) {
+            prohibitedReasons.add("ip-correlation");
+        } else if (distinctIps == 2) {
+            manualReasons.add("ip-correlation");
+        }
+
+        long distinctRegions = transactionRepository.countDistinctRegionsExcluding(
+                transaction.getNumber(), transaction.getRegion(), startDate, endDate);
+        if (distinctRegions > 2) {
+            prohibitedReasons.add("region-correlation");
+        } else if (distinctRegions == 2) {
+            manualReasons.add("region-correlation");
+        }
+
         Collections.sort(prohibitedReasons);
         Collections.sort(manualReasons);
 
+        TransactionResult result;
         if (!prohibitedReasons.isEmpty()) {
-            return ResponseEntity.ok(new TransactionResult("PROHIBITED",
-                    String.join(", ", prohibitedReasons)));
+            result = new TransactionResult("PROHIBITED", String.join(", ", prohibitedReasons));
         } else if (!manualReasons.isEmpty()) {
-            return ResponseEntity.ok(new TransactionResult("MANUAL_PROCESSING",
-                    String.join(", ", manualReasons)));
+            result = new TransactionResult("MANUAL_PROCESSING", String.join(", ", manualReasons));
         } else {
-            return ResponseEntity.ok(new TransactionResult("ALLOWED", "none"));
+            result = new TransactionResult("ALLOWED", "none");
         }
+
+        TransactionRecord record = new TransactionRecord();
+        record.setAmount(transaction.getAmount());
+        record.setIp(transaction.getIp());
+        record.setNumber(transaction.getNumber());
+        record.setRegion(transaction.getRegion());
+        record.setDate(transaction.getDate());
+        transactionRepository.save(record);
+
+        return ResponseEntity.ok(result);
     }
 
     // ── Suspicious IP blacklist ──────────────────────────────────────────────
@@ -82,8 +115,7 @@ public class TransactionController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid IP address");
         }
         try {
-            SuspiciousIp saved = suspiciousIpRepository.save(request);
-            return ResponseEntity.ok(saved);
+            return ResponseEntity.ok(suspiciousIpRepository.save(request));
         } catch (DataIntegrityViolationException e) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "IP already blacklisted");
         }
@@ -116,8 +148,7 @@ public class TransactionController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid card number");
         }
         try {
-            StolenCard saved = stolenCardRepository.save(request);
-            return ResponseEntity.ok(saved);
+            return ResponseEntity.ok(stolenCardRepository.save(request));
         } catch (DataIntegrityViolationException e) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Card already blacklisted");
         }
